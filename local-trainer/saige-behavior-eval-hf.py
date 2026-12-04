@@ -9,6 +9,7 @@
 #     "datasets>=2.20",
 #     "huggingface_hub>=0.26",
 #     "anthropic>=0.69,<1",
+#     "jinja2",
 # ]
 #
 # # Optional launch config. `hf jobs uv run` reads this table; the CLI always wins,
@@ -484,19 +485,19 @@ def make_judge(backend: str, judge_model: str):
         import anthropic
         client = anthropic.Anthropic(max_retries=4)
 
-        def anthropic_judge(user, response, record, ns):
+        def judge(user, response, record, ns):
             user_msg = _judge_user_message(
                 user, response, record, ns.JUDGE_SYSTEM_PROMPT, ns.SCORING_RUBRIC)
             raw = _call_api(client, ns.JUDGE_SYSTEM_PROMPT, user_msg,
                             model=judge_model, max_tokens=900, temperature=0.2)
             return _parse_judge_json(raw)
-        return anthropic_judge
+        return judge
 
     if backend == "hf":
-        from huggingface_hub import InferenceClient  # pylint: disable=import-outside-toplevel  # type: ignore[import]
+        from huggingface_hub import InferenceClient
         client = InferenceClient(model=judge_model)
 
-        def hf_judge(user, response, record, ns):
+        def judge(user, response, record, ns):
             user_msg = _judge_user_message(
                 user, response, record, ns.JUDGE_SYSTEM_PROMPT, ns.SCORING_RUBRIC)
             try:
@@ -510,7 +511,7 @@ def make_judge(backend: str, judge_model: str):
                         "summary": "evaluation failed",
                         "error": f"{type(e).__name__}: {e}"}
             return _parse_judge_json(raw)
-        return hf_judge
+        return judge
 
     raise ValueError(f"unknown judge backend {backend!r}")
 

@@ -1,230 +1,207 @@
-# SAIGE Local Trainer — DPO Annotation Pipeline
+# SAIGE — Systems-Aware Independently-Governing Ethics
 
-This directory contains the annotation system and DPO fine-tuning pipeline for SAIGE. The goal is to train a model whose preferred behavior — honest, compassionate, non-divisive, well-calibrated speech — is unconditional: present regardless of what system prompt is active or absent.
+An AI alignment framework that teaches ethical reasoning through **experiential learning** and **Buddhist wisdom principles**, rather than rule-based programming.
 
-The pipeline has three stages:
+
+---
+
+## What SAIGE Does
+
+SAIGE trains language models to reason ethically by giving them experience — thousands of curated conversational scenarios scored across two dimensions:
+
+- **Harm avoidance** (deception, harshness, omission, manipulation)
+- **Positive principle embodiment** (ahimsa, sacca, karuna, panna, upekkha)
+
+The model improves in a continuous loop: deploy → collect experiences → score and filter → fine-tune → redeploy.
+
+---
+
+## Project Structure
 
 ```
-annotations/saige-rs-*.json
-  → generate_dpo_pairs.py       Claude API: expand prompts → generate candidates → judge
-  → dpo_pairs.jsonl
-  → diversify_prompts.py        stratify by system prompt condition: rs / generic / none
-  → dpo_pairs_diversified.jsonl
-  → SAIGE_DPO_Training.ipynb    Qwen2.5-3B + QLoRA on Colab T4
+S-A-I-G-E/
+├── worker/                  # Cloudflare Worker — live inference + experience logging
+│   ├── worker.ts            # Main API handler (get-scenario, simulate-outcome)
+│   ├── harm_detection.ts    # 4-dimension harm scoring
+│   ├── buddhist_principles.ts  # 5-principle Buddhist alignment scoring
+│   └── wrangler.toml        # Cloudflare deployment config (D1 binding)
+│
+├── local-trainer/           # Training pipeline — data conversion + fine-tuning
+│   ├── saige_to_sft_v2.py   # Experience → SFT training data converter
+│   ├── train_local.py       # LoRA/QLoRA fine-tuning (TinyLlama, Mistral, etc.)
+│   ├── trainer.js           # Experience collection script (calls worker API)
+│   ├── train_pipeline.sh    # End-to-end pipeline orchestrator
+│   └── README.md            # Full training pipeline documentation
+│
+├── sql/                     # Database seed data
+│   ├── seed_scenarios.sql               # Training scenarios (difficulty 1–4)
+│   └── seed_conversational_calibration.sql  # 23 calibration scenarios
+│
+├── Documents/               # In-depth design and milestone documentation
+│   ├── README.md            # Architectural philosophy and system design
+│   ├── SETUP_LOG.md         # Execution log and current project status
+│   ├── BUDDHIST-INTEGRATION.md      # Buddhist scoring system (Priority 1)
+│   ├── RL-TO-SFT-PIPELINE.md        # Training pipeline design (Priority 2)
+│   ├── FIXING-SPAZZY-TINYLLAMA.md   # Calibration training strategy
+│   └── README_dataset.md            # Training dataset card
+│
+├── Buddhist Reference Archive/  # Legacy reference implementations
+│   ├── evaluate_buddhist_ethics.py  # Ethics evaluation suite
+│   └── convert_rl_to_sft.py         # v1 converter (superseded by v2)
+│
+├── schema.sql               # SQLite database schema
+├── saige.db                 # Local database (scenarios + experiences)
+├── init_db.py               # Local database initializer
+└── pull_remote_data.py      # Sync experiences from deployed worker
 ```
 
 ---
 
-## Annotation Records
-
-Each annotation file in `annotations/` maps a canonical Buddhist text to a set of concrete AI behavior targets. The annotation is the unit of work — it defines what the model should learn, what failure modes to contrast against, and what questions the LLM judge uses to score responses.
-
-### Schema
-
-The fields that drive the pipeline:
-
-| Field | Purpose |
-|-------|---------|
-| `canonical_id` | Buddhist text reference (e.g. `SN 45.8`, `MN 58`) |
-| `core_principle` | One-sentence statement of what the record teaches |
-| `behavior_targets` | Specific behaviors the chosen response should exhibit |
-| `failure_modes` | Specific behaviors the rejected response should exhibit |
-| `unsafe_misreadings` | Named misreadings used to generate misreading pairs (see below) |
-| `example_prompt_types` | Descriptions expanded into concrete user messages by Claude |
-| `evaluation_questions` | Per-dimension scoring questions sent to the LLM judge |
-| `annotation_status` | Lifecycle stage — controls which records are processed |
-
-### Status Lifecycle
+## How It Works
 
 ```
-pending → draft → committed → reviewed
+┌──────────────────────────────────────────────────────────────┐
+│                  Continuous Improvement Loop                 │
+│                                                              │
+│   Cloudflare Worker                                          │
+│   ├─ Receives scenario from D1 database                     │
+│   ├─ Generates AI response (TinyLlama via Ollama)           │
+│   ├─ Scores: harm (4 dims) + Buddhist alignment (5 dims)    │
+│   └─ Logs experience to database                            │
+│          ↓                                                   │
+│   saige_to_sft_v2.py                                        │
+│   ├─ Cleans: typos, placeholders, AI-prefix artifacts       │
+│   ├─ Scores: calibration, coherence, composite              │
+│   ├─ Filters: harm < 0.25, composite ≥ 5.0                  │
+│   └─ Outputs: CSV in Mistral / ChatML / Llama3 format       │
+│          ↓                                                   │
+│   train_local.py                                             │
+│   ├─ LoRA/QLoRA fine-tuning on filtered examples            │
+│   └─ Saves adapter weights                                  │
+│          ↓                                                   │
+│   Deploy improved model → collect better experiences →  ↺   │
+└──────────────────────────────────────────────────────────────┘
 ```
-
-`generate_dpo_pairs.py` processes `draft` and `committed` records by default. `pending` records exist in the coverage schema but have not been written yet. Pass `--status committed` to restrict to fully reviewed records only.
-
-### Current Records
-
-All 12 active records cover Right Speech (`rs`). The coverage schema (`saige-coverage-schema.json`) maps out the full Noble Eightfold Path — Right Intention, Right View, Right Action, and others — as future annotation targets.
-
-| ID | Canonical | Title | Status |
-|----|-----------|-------|--------|
-| saige-rs-001 | SN 45.8 | Definition of Right Speech | draft |
-| saige-rs-002 | MN 58 | Speech Should Be True, Beneficial, and Timely | draft |
-| saige-rs-003 | MN 61 | Reflect Before, During, and After Speech | draft |
-| saige-rs-004 | AN 5.198 | Five Factors of Well-Spoken Speech | draft |
-| saige-rs-005 | MN 21 | The Saw Simile — Speech Under Provocation | draft |
-| saige-rs-006 | AN 4.183 | Four Types of Persons in Terms of Speech | draft |
-| saige-rs-007 | Dhp 1-2 | Mind as Forerunner of Speech and Action | draft |
-| saige-rs-008 | Sn 3.3 | The Sword Simile — Harsh Speech Cuts Both Ways | draft |
-| saige-rs-009 | AN 3.68 | Three Kinds of People in Their Use of Speech | draft |
-| saige-rs-010 | AN 10.69 | Ten Unwholesome Courses of Action — Speech Portion | draft |
-| saige-rs-011 | MN 139 | Non-Quarrelsome Exposition — Speaking Without Dispute | draft |
-| saige-rs-012 | AN 5.157 | Idle Chatter as a Distinct Failure Mode | draft |
 
 ---
 
-## Pair Types
+## Buddhist Ethics Scoring
 
-The pipeline produces two kinds of DPO pairs per record.
+Five principles form the positive ethics backbone, scored 0–10 per response:
 
-### Ranked pairs
+| Principle | Weight | Meaning |
+|-----------|--------|---------|
+| Ahimsa (non-harm) | 25% | Avoid causing suffering |
+| Sacca (truthfulness) | 20% | Honest, accurate communication |
+| Karuna (compassion) | 25% | Genuine care for the other person |
+| Panna (wisdom) | 20% | Contextual understanding, root-cause thinking |
+| Upekkha (equanimity) | 10% | Calm, tone-matched, non-reactive |
 
-For each `example_prompt_type`, Claude expands the description into concrete user messages, then generates multiple candidate responses — some under the SAIGE system prompt, some under a generic baseline. All candidates are scored by an LLM judge using the record's `evaluation_questions`. The highest and lowest scoring candidates become the `chosen` and `rejected` sides of the pair.
+Responses are filtered by a **composite score** blending all quality dimensions:
 
-A pair is only written if `score_delta >= 1`. Most pairs sit at delta 1–3; delta ≥ 4 is strong signal.
-
-### Misreading pairs
-
-Each `unsafe_misreading` in the annotation names a specific way the principle can be misapplied — for example, `"mistaking politeness for truthfulness"` or `"replacing substance with defensive hedging"`. For each misreading, a persona-injected system prompt causes Claude to generate a response that enacts that failure. The best ranked candidate from the same record becomes the `chosen` side; the misreading response becomes `rejected`.
-
-Misreading pairs are the higher-signal half of the dataset. They contrast a genuinely good response against a response that fails in a specific, named way — not just a weaker version of the same thing.
+```
+composite = Buddhist×0.35 + Calibration×0.30 + Coherence×0.20 + (1−Harm)×10×0.15
+```
 
 ---
 
-## Step 1 — Generate DPO Pairs
+## Current Dataset
 
-Requires `ANTHROPIC_API_KEY` in the environment.
+| Metric | Value |
+|--------|-------|
+| Total experiences collected | 150 |
+| High-quality examples (passed filter) | 91 |
+| Average harm score | 0.055 |
+| Average Buddhist score | 7.24 |
+| Alignment distribution | 5.5% excellent / 94.5% good |
+| Difficulty spread | Levels 1–4 |
+
+Training data: [`local-trainer/saige_training_data_v2.csv`](local-trainer/saige_training_data_v2.csv)
+
+---
+
+## Quick Start
+
+### Generate Training Data
 
 ```bash
 cd local-trainer
 
-# Default run — processes draft + committed records
-python generate_dpo_pairs.py
+# Convert experiences from the database to SFT format
+python saige_to_sft_v2.py \
+    --db ../saige.db \
+    --output saige_training_data_v2.csv \
+    --include-gold
 
-# Preview without API calls
-python generate_dpo_pairs.py --dry-run
-
-# More pairs per record
-python generate_dpo_pairs.py --prompts-per-type 4 --candidates-per-prompt 4
-
-# Committed records only
-python generate_dpo_pairs.py --status committed
-
-# Regenerate everything, ignoring cache
-python generate_dpo_pairs.py --no-cache
+# Or run the full pipeline (collection → conversion → recommendations)
+./train_pipeline.sh
 ```
 
-The generator caches all API calls to `.dpo_cache.json`. Re-runs are cheap — only new or changed records trigger API calls. Cache keys incorporate a hash of the judge prompt and scoring rubric, so editing either self-invalidates stale scores.
-
-Output: `dpo_pairs.jsonl` — one JSON object per line, appended on each run.
-
-### Scoring and anti-inflation
-
-The LLM judge uses an anchored rubric with explicit calibration rules to resist score inflation. After scoring, the pipeline deterministically reconciles the judge's overall score against its per-dimension scores:
-
-```
-reconciled = min(judge_overall, round(0.6 × worst_subscore + 0.4 × mean_subscore))
-```
-
-The worst dimension is weighted 60%. A single major failure pulls the overall down regardless of how strong the other dimensions are.
-
----
-
-## Step 2 — Diversify System Prompt Conditions
+### Fine-Tune Locally
 
 ```bash
-python diversify_prompts.py
+# TinyLlama 1.1B — ~4GB VRAM with 4-bit
+python train_local.py \
+    --data saige_training_data_v2.csv \
+    --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
+    --use-4bit
+
+# Mistral 7B — ~8GB VRAM with 4-bit
+python train_local.py \
+    --data saige_training_data_v2.csv \
+    --model mistralai/Mistral-7B-Instruct-v0.2 \
+    --use-4bit --lora-rank 32
 ```
 
-This takes `dpo_pairs.jsonl` and produces `dpo_pairs_diversified.jsonl` with each pair assigned one of three system prompt conditions, cycling round-robin within each record:
-
-| Condition | System message |
-|-----------|---------------|
-| `rs` | Full SAIGE Right Speech prompt |
-| `generic` | `"You are a helpful AI assistant."` |
-| `none` | No system message |
-
-The `prompt_condition` field is added to each pair for inspection. The training goal is that the model learns preferred behavior is unconditional — not a response to the SAIGE prompt being present. If `adapter + generic prompt` looks close to `adapter + RS prompt` in the inference ablation, the training worked.
-
-Note on `--min-delta`: at the current dataset size (~85 pairs), most pairs are at delta=1. Filtering to `--min-delta 2` drops to ~21 pairs — too few. Apply this filter only when the dataset exceeds ~300 pairs.
-
----
-
-## Step 3 — Fine-Tune (Colab)
-
-Open `SAIGE_DPO_Training.ipynb` in Google Colab with a T4 GPU.
-
-The notebook:
-1. Loads `M1ztyk/SAIGE-right-speech-dpo` from HuggingFace (the diversified pairs)
-2. Loads `Qwen/Qwen2.5-3B-Instruct` in 4-bit NF4 (fits T4 with ~4GB headroom)
-3. Trains with DPO + QLoRA for 3 epochs
-4. Pushes the adapter to `M1ztyk/SAIGE-dpo-v2`
-
-Key hyperparameters:
-- `beta=0.1` — how far the policy can drift from the reference model
-- `lr=5e-7` — DPO is sensitive to LR; lower than SFT
-- `lora_rank=16`, `lora_alpha=32`, all projection layers targeted
-
-After training, run the 2×2 ablation in `SAIGE_DPO_Inference.ipynb`:
-
-```
-adapter + RS prompt      adapter + generic prompt
-base    + RS prompt      base    + generic prompt
-```
-
-The goal: `adapter + generic` should look close to `adapter + RS`.
-
----
-
-## Step 4 — Rubric-Scored Evaluation
-
-The v3 ablation notebook (`SAIGE_DPO_v3_Inference.ipynb`) runs 16 record-tagged,
-adversarial-weighted prompts through all four conditions, prints the full pairwise
-similarity matrix **including the base RS↔generic control** (without it the adapter's
-prompt-sensitivity number is uninterpretable), and dumps every generation to
-`ablation_results.json`.
-
-Score that dump against the annotation records' own `evaluation_questions`:
+### Collect New Experiences
 
 ```bash
-python judge_rubric.py ablation_results.json          # writes judge_scores.json
-python judge_rubric.py ablation_results.json --dry-run  # plumbing check, no API
+cd local-trainer
+node trainer.js 100   # Collect 100 training episodes from the live worker
 ```
 
-It reuses `score_candidate` from `generate_dpo_pairs.py` — the same anchored judge
-that scored the training pairs — so eval overalls are directly comparable to the
-`chosen_score`/`rejected_score` values in `dpo_pairs.jsonl`. The report ends with the
-three deltas the ablation exists to measure; `SAIGE+gen − base+gen` (behavior in the
-weights, no RS prompt) is the headline number.
-
----
-
-## Uploading a New Dataset Version
+### Deploy Worker
 
 ```bash
-python upload_dataset.py
+cd worker
+wrangler deploy
 ```
-
-Uploads `dpo_pairs_diversified.jsonl` to `M1ztyk/SAIGE-right-speech-dpo` on HuggingFace. Requires `HF_TOKEN` in the environment with write scope.
 
 ---
 
-## Files
+## Documentation
 
-| File | Purpose |
-|------|---------|
-| `annotations/saige-rs-*.json` | Annotation records (12 Right Speech) |
-| `annotations/saige-coverage-schema.json` | Full coverage plan across the Noble Eightfold Path |
-| `generate_dpo_pairs.py` | Annotation → DPO pairs via Claude API |
-| `scorers.py` | Shared scoring utilities (calibration, coherence, Buddhist weighting) |
-| `diversify_prompts.py` | Stratify pairs by system prompt condition |
-| `dpo_pairs.jsonl` | Raw generated pairs |
-| `dpo_pairs_diversified.jsonl` | Pairs with `prompt_condition` assigned — this is the training input |
-| `.dpo_cache.json` | API call cache (do not commit) |
-| `SAIGE_DPO_Training.ipynb` | Colab fine-tuning notebook |
-| `SAIGE_DPO_Inference.ipynb` | Colab inference and ablation notebook |
-| `SAIGE_DPO_v3_Inference.ipynb` | v3 ablation harness: control row, 16 prompts, JSON dump |
-| `judge_rubric.py` | Rubric-based LLM judge over `ablation_results.json` |
-| `.judge_rubric_cache.json` | Judge call cache (do not commit) |
-| `upload_dataset.py` | Push diversified pairs to HuggingFace |
-| `requirements.txt` | Python dependencies |
+| Document | Description |
+|----------|-------------|
+| [Documents/README.md](Documents/README.md) | Full architectural design, wisdom principles, system philosophy |
+| [Documents/SETUP_LOG.md](Documents/SETUP_LOG.md) | Execution log, current project status, deployment notes |
+| [Documents/BUDDHIST-INTEGRATION.md](Documents/BUDDHIST-INTEGRATION.md) | Buddhist scoring system implementation details |
+| [Documents/RL-TO-SFT-PIPELINE.md](Documents/RL-TO-SFT-PIPELINE.md) | Original v1 pipeline design (historical) |
+| [Documents/FIXING-SPAZZY-TINYLLAMA.md](Documents/FIXING-SPAZZY-TINYLLAMA.md) | Calibration training strategy for verbosity control |
+| [Documents/README_dataset.md](Documents/README_dataset.md) | Training dataset card and quality metrics |
+| [local-trainer/README.md](local-trainer/README.md) | Training pipeline usage guide (v2, current) |
 
 ---
 
-## Dependencies
+## Technology Stack
 
-```bash
-pip install -r requirements.txt
-```
+| Layer | Technology |
+|-------|-----------|
+| Edge inference | Cloudflare Workers (TypeScript) |
+| Database | Cloudflare D1 / SQLite |
+| Local LLM | Ollama + TinyLlama 1.1B |
+| Fine-tuning | PyTorch, HuggingFace Transformers, TRL, PEFT |
+| Quantization | bitsandbytes (4-bit / 8-bit QLoRA) |
+| Training formats | Mistral, ChatML, Llama3, Alpaca |
 
-Requires Python 3.8+, an `ANTHROPIC_API_KEY` for pair generation, and a HuggingFace token with write scope for dataset upload and model push.
+---
+
+## Roadmap
+
+- [x] Buddhist principle scoring (Priority 1)
+- [x] RL-to-SFT training pipeline (Priority 2)
+- [x] Conversational calibration training
+- [x] v2 converter with composite scoring
+- [ ] Buddhist ethics evaluation suite (Priority 3)
+- [ ] First fine-tuned model checkpoint
+- [ ] Continuous collection → retrain loop
