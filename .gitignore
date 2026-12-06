@@ -21,3 +21,6 @@ __pycache__/
 *.pyc
 local-trainer/.judge_rubric_cache.json
 *.safetensors
+
+# context-distillation pipeline working data (lives in the saige-runs bucket)
+local-trainer/distill_work/
