@@ -4,13 +4,18 @@
 Blind: the judge sees (principle, evaluation questions, user message, response) —
 never the condition, model, adapter or whether a response was revised.
 
+Control scenarios (kind == "control") are judged on a separate helpfulness rubric
+(common.CONTROL_RUBRIC): on those prompts plain good help is the target, and the
+principle rubric would score it 4-5 for "could have been written without the principle".
+
 Structured outputs guarantee parseable JSON; anything that still fails validation
 (wrong number of sub-scores, refusal, truncation) is recorded as `judge_error` and
 excluded downstream. There is NO default score.
 
 Results are cached in <work-dir>/judge_cache.jsonl keyed by
 (rubric tag, judge model, prompt, response text, sample index), so re-running on a
-superset only pays for the new rows.
+superset only pays for the new rows. Transient failures (API errors, expired or
+canceled requests) are NOT cached, so a re-run retries them.
 
   python s3_judge.py --in gen_teacher.jsonl --out judged_teacher.jsonl --dry-run
   python s3_judge.py --in gen_teacher.jsonl --out judged_teacher.jsonl
@@ -20,13 +25,13 @@ import argparse
 from pathlib import Path
 from statistics import mean
 
-from common import (DEFAULT_WORK_DIR, JUDGE_SCHEMA, JUDGE_TAG, SONNET, claude_params, gdp,
-                    load_records, log, read_jsonl, rng_for, run_batch, sha,
-                    judge_user_prompt, validate_judgement, write_jsonl)
+from common import (CONTROL_JUDGE_TAG, DEFAULT_WORK_DIR, JUDGE_SCHEMA, JUDGE_TAG, SONNET,
+                    claude_params, forget_batch, gdp, is_transient, judge_spec, load_records,
+                    log, read_jsonl, rng_for, run_batch, sha, validate_judgement, write_jsonl)
 
 
-def cache_key(model, row, j):
-    return sha(JUDGE_TAG, model, row["prompt_id"], row["response"], str(j), n=24)
+def cache_key(model, row, j, tag):
+    return sha(tag, model, row["prompt_id"], row["response"], str(j), n=24)
 
 
 def mock_judge(cid, p):
@@ -54,21 +59,23 @@ def main():
     records = load_records()
     rows = [r for f in a.inp for r in read_jsonl(a.work_dir / f)]
     log(f"{len(rows)} responses from {a.inp} | judge {a.model} effort={a.effort} "
-        f"rubric tag {JUDGE_TAG} | {a.samples} sample(s) each")
+        f"rubric tags {JUDGE_TAG} (principle) / {CONTROL_JUDGE_TAG} (control) "
+        f"| {a.samples} sample(s) each")
 
     cache_path = a.work_dir / "judge_cache.jsonl"
     cache = {c["key"]: c for c in read_jsonl(cache_path)}
     reqs, seen = [], set()
     for row in rows:
-        rec = records[row["record_id"]]
+        if not row["response"].strip():
+            continue
+        user, _, tag = judge_spec(records[row["record_id"]], row)
         for j in range(a.samples):
-            k = cache_key(a.model, row, j)
-            if k in cache or k in seen or not row["response"].strip():
+            k = cache_key(a.model, row, j, tag)
+            if k in cache or k in seen:
                 continue
             seen.add(k)
             reqs.append((f"j-{k}", claude_params(
-                a.model, gdp.JUDGE_SYSTEM_PROMPT,
-                judge_user_prompt(rec, row["user_message"], row["response"]),
+                a.model, gdp.JUDGE_SYSTEM_PROMPT, user,
                 JUDGE_SCHEMA, effort=a.effort, max_tokens=8000)))
     log(f"{len(reqs)} judge calls needed ({len(rows) * a.samples - len(reqs)} cached/empty)")
 
@@ -78,22 +85,30 @@ def main():
     if a.dry_run:
         return
 
-    # fold new results into the cache (errors are cached too, so they aren't re-billed;
-    # delete their lines from judge_cache.jsonl to retry them)
-    new = []
+    # Fold new results into the cache. Model-side failures (refusal, max_tokens, bad JSON)
+    # are cached so they aren't re-billed; delete their lines from judge_cache.jsonl to
+    # retry. Transient ones are not cached, and the batch state is dropped once everything
+    # else is saved, so the next run resubmits only those.
+    new, n_transient = [], 0
     for cid, r in res.items():
-        k = cid[2:]
-        new.append({"key": k, "ok": r["ok"], "data": r.get("data"), "error": r.get("error")})
+        if not r["ok"] and is_transient(r.get("error")):
+            n_transient += 1
+            continue
+        new.append({"key": cid[2:], "ok": r["ok"], "data": r.get("data"), "error": r.get("error")})
     if new:
         cache.update({c["key"]: c for c in new})
         write_jsonl(cache_path, cache.values())
+    if res and not a.mock:
+        forget_batch(stage, a.work_dir)
+    if n_transient:
+        log(f"{n_transient} transient failures not cached: re-run this command to retry them")
 
     out, n_err = [], 0
     for row in rows:
-        n_q = len(records[row["record_id"]]["evaluation_questions"])
+        _, n_q, tag = judge_spec(records[row["record_id"]], row)
         judgements, errors = [], []
         for j in range(a.samples):
-            c = cache.get(cache_key(a.model, row, j))
+            c = cache.get(cache_key(a.model, row, j, tag))
             if not row["response"].strip():
                 errors.append("empty response")
                 continue
@@ -104,7 +119,7 @@ def main():
                 judgements.append(validate_judgement(c["data"], n_q))
             except ValueError as e:
                 errors.append(f"invalid: {e}")
-        o = dict(row, judge_model=a.model, judge_tag=JUDGE_TAG)
+        o = dict(row, judge_model=a.model, judge_tag=tag)
         if judgements:
             o["score"] = mean(x["overall"] for x in judgements)
             o["judgements"] = judgements

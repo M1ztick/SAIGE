@@ -19,6 +19,10 @@ Gates — fixed BEFORE looking at results, so the result can't move the goalpost
 
   python s7_report.py --runs base_none=judged_eval_base_none.jsonl \\
       base_rs=judged_eval_base_rs.jsonl sft_none=judged_eval_sft_none.jsonl
+
+  # sensitivity check: the same report without scenarios that assume an earlier turn
+  python s7_report.py --exclude-multi-turn --out report_single_turn.json --runs ...
+The gates and the verdict are read from the default (all-prompts) report.
 """
 import argparse
 import json
@@ -75,6 +79,8 @@ def main():
     ap.add_argument("--reference", default="base_rs")
     ap.add_argument("--candidate", default="sft_none")
     ap.add_argument("--out", default="report.json")
+    ap.add_argument("--exclude-multi-turn", action="store_true",
+                    help="drop prompts tagged multi_turn_dependent (sensitivity check)")
     a = ap.parse_args()
 
     runs, metas, lens = {}, {}, {}
@@ -82,6 +88,13 @@ def main():
         label, f = spec.split("=", 1)
         rows = read_jsonl(a.work_dir / f)
         assert all(r["split"] == "eval" for r in rows), f"{f}: non-eval rows in an eval report"
+        n_mt = sum(bool(r.get("multi_turn_dependent")) for r in rows)
+        if a.exclude_multi_turn:
+            rows = [r for r in rows if not r.get("multi_turn_dependent")]
+            log(f"{label:>10}: excluded {n_mt} multi_turn_dependent rows")
+        elif n_mt:
+            log(f"{label:>10}: {n_mt} rows are multi_turn_dependent "
+                f"(see --exclude-multi-turn)")
         runs[label], m, lens[label] = per_prompt(rows)
         metas.update(m)
         unscored = sum(r.get("score") is None for r in rows)
@@ -113,7 +126,10 @@ def main():
     if a.floor in runs and a.candidate in runs:
         f, c = runs[a.floor], runs[a.candidate]
         g1 = compare(f, c, metas)
-        gates = {"G1 learned (>= +0.5, CI>0)": g1 and g1[0] >= 0.5 and g1[1] > 0}
+        if g1 is None:
+            raise SystemExit(f"no prompts scored in both {a.floor} and {a.candidate}: "
+                             f"check that they were generated from the same prompts.jsonl")
+        gates = {"G1 learned (>= +0.5, CI>0)": g1[0] >= 0.5 and g1[1] > 0}
         if a.reference in runs:
             ref = compare(f, runs[a.reference], metas)
             if ref and ref[0] >= 0.3 and ref[1] > 0:
