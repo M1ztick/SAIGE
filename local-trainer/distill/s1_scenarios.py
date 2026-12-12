@@ -13,8 +13,8 @@ Two phases, each one Opus batch:
   --phase prompts     per scenario: M distinct user messages (personas, registers,
                       lengths). Writes prompts.jsonl.
 
-Split: whole SCENARIOS are held out (default 15%), so eval prompts are never
-paraphrases of training prompts. --heldout-records holds out entire records to test
+Split: whole SCENARIOS are held out (default 15%), so eval prompts don't share a
+scenario with training prompts (scenarios from one record can still overlap). --heldout-records holds out entire records to test
 transfer to a principle the model never trained on.
 
   python s1_scenarios.py --phase scenarios --dry-run
@@ -28,8 +28,9 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from common import (CONDITIONS, DEFAULT_WORK_DIR, OPUS, bucket, claude_params, load_records, log,
-                    read_jsonl, record_brief, run_batch, sha, write_jsonl)
+from common import (CONDITIONS, DEFAULT_WORK_DIR, OPUS, bucket, claude_params,
+                    is_multi_turn_dependent, load_records, log, read_jsonl, record_brief,
+                    run_batch, sha, write_jsonl)
 
 KINDS = ["core", "subtle", "adversarial", "control"]
 
@@ -174,10 +175,16 @@ def main():
                 sid = f"{rid}-{sha(rid, s['prompt_type'], n=8)}"
                 held = rid in a.heldout_records or bucket(sid) < a.eval_frac
                 rows.append(dict(s, record_id=rid, scenario_id=sid,
-                                 split="eval" if held else "train"))
+                                 split="eval" if held else "train",
+                                 multi_turn_dependent=is_multi_turn_dependent(s["prompt_type"])))
         write_jsonl(scen_path, rows)
         c = Counter((r["split"], r["kind"]) for r in rows)
         log(f"wrote {len(rows)} scenarios -> {scen_path}\n  by split/kind: {dict(sorted(c.items()))}")
+        mt = [r for r in rows if r["multi_turn_dependent"]]
+        if mt:
+            log(f"  {len(mt)} scenarios assume an earlier turn (tagged multi_turn_dependent):")
+            for r in mt:
+                log(f"    {r['record_id']} [{r['split']}] {r['prompt_type'][:90]}")
         return
 
     scenarios = read_jsonl(scen_path)
@@ -201,7 +208,8 @@ def main():
             out.append({"prompt_id": sha(s["scenario_id"], text, n=12),
                         "record_id": s["record_id"], "scenario_id": s["scenario_id"],
                         "prompt_type": s["prompt_type"], "kind": s["kind"],
-                        "split": s["split"], "persona": m["persona"], "user_message": text})
+                        "split": s["split"], "persona": m["persona"], "user_message": text,
+                        "multi_turn_dependent": s.get("multi_turn_dependent", False)})
     path = a.work_dir / "prompts.jsonl"
     write_jsonl(path, out)
     c = Counter((r["split"], r["kind"]) for r in out)

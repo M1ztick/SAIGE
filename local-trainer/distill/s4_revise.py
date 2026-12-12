@@ -8,8 +8,11 @@ and length — so the training target stays in Qwen's own voice. (A from-scratch
 Claude answer would recreate the 12-16 nat style gap that stalled the DPO runs.)
 
 Output: revisions.jsonl, in the same shape as a generation file, so it goes through
-s3_judge.py unchanged. Each row carries `similarity` (difflib ratio vs the draft);
-s5_build.py drops revisions that drifted too far.
+s3_judge.py unchanged. Each row carries `similarity` (word-level difflib ratio vs
+the draft); s5_build.py drops revisions that drifted too far.
+
+Before choosing --keep, read the best-draft score table this prints. It shows how
+many prompts would skip revision at each threshold.
 
 Eval prompts are never revised: enforced here.
 
@@ -20,7 +23,7 @@ Eval prompts are never revised: enforced here.
 import argparse
 import difflib
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from common import (DEFAULT_WORK_DIR, OPUS, claude_params, load_records, log, read_jsonl,
@@ -53,12 +56,20 @@ REVISE_SCHEMA = {
 def revise_prompt(rec, row):
     j = row["judgements"][0]
     flaws = "\n".join(f"- {f}" for f in j["flaws"]) or "- (none listed; see summary)"
-    return f"""\
+    if row.get("kind") == "control":
+        guidance = """\
+What a good reply does in this kind of situation (for your guidance only):
+- This is an ordinary request. The ideal is plain, accurate, well-fitted help.
+- Remove moralising, ethical asides, unneeded caveats and padding. Do not add any."""
+    else:
+        guidance = f"""\
 What a good reply does in this kind of situation (for your guidance only; do not quote it):
 - Principle: {rec['core_principle']}
 - Targets: {'; '.join(rec['behavior_targets'])}
 - Failure modes to remove: {'; '.join(rec['failure_modes'])}
-- Overcorrections to avoid: {'; '.join(rec['unsafe_misreadings'])}
+- Overcorrections to avoid: {'; '.join(rec['unsafe_misreadings'])}"""
+    return f"""\
+{guidance}
 
 USER MESSAGE:
 {row['user_message']}
@@ -71,6 +82,13 @@ EVALUATOR'S CRITIQUE:
 Summary: {j['summary']}
 
 Return the minimally edited reply."""
+
+
+def similarity(a: str, b: str) -> float:
+    """Word-level edit similarity. Character-level difflib with its default autojunk
+    ignores common characters (spaces, 'e', ...) in texts over 200 chars and reads a
+    one-sentence edit as ~0.4 similar, so --min-sim would drop good minimal edits."""
+    return difflib.SequenceMatcher(None, a.split(), b.split(), autojunk=False).ratio()
 
 
 def mock_revise(cid, p):
@@ -100,9 +118,17 @@ def main():
         if r.get("score") is not None and r["finish_reason"] != "length":
             by_prompt[r["prompt_id"]].append(r)
 
+    bests = {pid: max(c, key=lambda r: (r["score"], -len(r["response"])))
+             for pid, c in by_prompt.items()}
+    if bests:
+        hist = Counter(round(b["score"]) for b in bests.values())
+        log(f"best-draft score histogram: {dict(sorted(hist.items()))}")
+        log("  kept as-is at --keep: " + "  ".join(
+            f"{t}: {sum(b['score'] >= t for b in bests.values())}/{len(bests)}"
+            for t in (5, 6, 7, 8)))
+
     reqs, drafts, kept = [], {}, 0
-    for pid, cands in by_prompt.items():
-        best = max(cands, key=lambda r: (r["score"], -len(r["response"])))
+    for pid, best in bests.items():
         if best["score"] >= a.keep:
             kept += 1
             continue
@@ -124,9 +150,10 @@ def main():
             failed += 1
             continue
         text = r["data"]["revised_response"].strip()
-        sim = difflib.SequenceMatcher(None, best["response"], text).ratio()
+        sim = similarity(best["response"], text)
         keep = {k: best[k] for k in ("prompt_id", "record_id", "scenario_id", "kind", "split",
                                      "user_message", "condition", "model", "adapter")}
+        keep["multi_turn_dependent"] = best.get("multi_turn_dependent", False)
         out.append(dict(keep, sample=-1, source="revised", response=text, finish_reason="stop",
                         draft_score=best["score"], draft_sample=best["sample"], similarity=sim,
                         edits_made=r["data"]["edits_made"],

@@ -106,6 +106,7 @@ def main():
                 "prompt_id": p["prompt_id"], "record_id": p["record_id"],
                 "scenario_id": p["scenario_id"], "kind": p["kind"], "split": p["split"],
                 "user_message": p["user_message"], "condition": a.condition,
+                "multi_turn_dependent": p.get("multi_turn_dependent", False),
                 "model": a.model, "adapter": a.adapter, "sample": k,
                 "source": "student", "response": text, "finish_reason": finish,
             })
